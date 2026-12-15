@@ -2906,13 +2906,13 @@ main (int    argc,
   char *old_cwd = NULL;
   pid_t pid;
   int event_fd = -1;
-  int child_wait_fd = -1;
+  int child_wait_pipe[2] = {-1, -1};
   int setup_finished_pipe[] = {-1, -1};
   const char *new_cwd;
   uid_t ns_uid;
   gid_t ns_gid;
   struct stat sbuf;
-  uint64_t val;
+  char child_wait_byte;
   int res UNUSED;
   cleanup_free char *args_data UNUSED = NULL;
   int intermediate_pids_sockets[2] = {-1, -1};
@@ -3104,9 +3104,10 @@ main (int    argc,
         clone_flags |= CLONE_NEWCGROUP;
     }
 
-  child_wait_fd = eventfd (0, EFD_CLOEXEC);
-  if (child_wait_fd == -1)
-    die_with_error ("eventfd()");
+  /* The child waits on this until we release it. It is a pipe rather than
+   * an eventfd so that the child sees EOF if we die before doing that. */
+  if (pipe2 (child_wait_pipe, O_CLOEXEC) == -1)
+    die_with_error ("pipe2()");
 
   /* Track whether pre-exec setup finished if we're reporting process exit */
   if (opt_json_status_fd != -1)
@@ -3202,13 +3203,16 @@ main (int    argc,
         }
 
       /* Let child run now that the uid maps are set up */
-      val = 1;
-      res = TEMP_FAILURE_RETRY (write (child_wait_fd, &val, 8));
-      /* Ignore res, if e.g. the child died and closed child_wait_fd we don't want to error out here */
-      close (child_wait_fd);
+      res = TEMP_FAILURE_RETRY (write (child_wait_pipe[1], "", 1));
+      /* Ignore res, if e.g. the child died we don't want to error out here.
+       * The read end is still open, so this can't raise SIGPIPE. */
+      close (child_wait_pipe[0]);
+      close (child_wait_pipe[1]);
 
       return monitor_child (event_fd, pid, setup_finished_pipe[0]);
     }
+
+  close (child_wait_pipe[1]);
 
   if (opt_pidns_fd != -1)
     {
@@ -3256,8 +3260,10 @@ main (int    argc,
     close (opt_json_status_fd);
 
   /* Wait for the parent to init uid/gid maps and drop caps */
-  res = read (child_wait_fd, &val, 8);
-  close (child_wait_fd);
+  res = TEMP_FAILURE_RETRY (read (child_wait_pipe[0], &child_wait_byte, 1));
+  close (child_wait_pipe[0]);
+  if (res != 1)
+    die ("Parent exited before setup finished");
 
   /* At this point we can completely drop root uid, but retain the
    * required permitted caps. This allow us to do full setup as

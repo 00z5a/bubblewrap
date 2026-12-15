@@ -129,6 +129,14 @@ $RUN --json-status-fd 42 $notanexecutable 42>json-status.json || true
 assert_not_file_has_content json-status.json '"exit-code": [0-9]'
 ok "exec failure doesn't include exit-code in json-status"
 
+# If the parent can't write the status, the child must not be left waiting
+# for it, holding our stdout open: cat would never see EOF
+if ! timeout 10 bash -c "$RUN --json-status-fd 42 true 42>/dev/full 2>err.txt | cat"; then
+    fatal "child still running after a failed json-status write"
+fi
+assert_file_has_content err.txt "No space left on device"
+ok "failed json-status write doesn't strand the child"
+
 # These tests require --unshare-user
 if test -n "${bwrap_is_suid:-}"; then
     ok_skip "no --cap-add support"
